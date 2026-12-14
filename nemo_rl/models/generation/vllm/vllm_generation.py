@@ -2058,6 +2058,68 @@ class VllmGeneration(GenerationInterface):
             for worker in self._refit_leader_workers()
         ]
 
+    def connect_training_engine_refit(
+        self,
+        ticket: bytes,
+        layout: dict[str, int],
+        refit_module_path: Optional[str] = None,
+    ) -> list[ray.ObjectRef]:
+        """Establish ``TrainingEngine`` M2N refit receivers on all generation workers."""
+        if not self.worker_group or not self.worker_group.workers:
+            raise RuntimeError("Worker group is not initialized")
+
+        method_name = (
+            "connect_training_engine_refit_async"
+            if self.cfg["vllm_cfg"]["async_engine"]
+            else "connect_training_engine_refit"
+        )
+        rank_prefix_list = resolve_vllm_rank_prefixes(
+            len(self.worker_group.workers), self.dp_size, self.vllm_dp_size
+        )
+        return self.worker_group.run_all_workers_multiple_data(
+            method_name,
+            rank_prefix=rank_prefix_list,
+            run_rank_0_only_axes=["tensor_parallel", "pipeline_parallel"],
+            common_kwargs={
+                "ticket": ticket,
+                "layout": layout,
+                "refit_module_path": refit_module_path,
+            },
+        )
+
+    def receive_training_engine_refit(
+        self, refit_timeout_s: Optional[float] = None
+    ) -> list[ray.ObjectRef]:
+        """Receive weights over the connected ``TrainingEngine`` M2N refit channel."""
+        if not self.worker_group or not self.worker_group.workers:
+            raise RuntimeError("Worker group is not initialized")
+
+        method_name = (
+            "receive_training_engine_refit_async"
+            if self.cfg["vllm_cfg"]["async_engine"]
+            else "receive_training_engine_refit"
+        )
+        return [
+            getattr(worker, method_name).remote(refit_timeout_s=refit_timeout_s)
+            for worker in self._refit_leader_workers()
+        ]
+
+    def close_training_engine_refit(self) -> None:
+        """Close ``TrainingEngine`` M2N refit receivers on all generation workers."""
+        if not self.worker_group or not self.worker_group.workers:
+            return
+        method_name = (
+            "close_training_engine_refit_async"
+            if self.cfg["vllm_cfg"]["async_engine"]
+            else "close_training_engine_refit"
+        )
+        ray.get(
+            [
+                getattr(worker, method_name).remote()
+                for worker in self._refit_leader_workers()
+            ]
+        )
+
     def start_gpu_profiling(self) -> None:
         """Start GPU profiling."""
         futures = self.worker_group.run_all_workers_single_data("start_gpu_profiling")

@@ -213,7 +213,7 @@ class TrainingEnginePolicyWorkerImpl(TQWorkerMixin, AbstractPolicyWorker):
         _, pack_pad_multiple, _ = _get_pack_sequence_parameters_for_megatron(
             megatron_cfg, sample_pad_multiple, engine_config["seq_length"]
         )
-        if recipe.router_replay_allow_missing:
+        if getattr(recipe, "router_replay_allow_missing", False):
             # Lets Megatron's router choose for a token without a recorded route. The
             # Megatron policy installs it when it arms its routers; the engine arms its own.
             _install_missing_route_fallback_patch()
@@ -747,6 +747,39 @@ class TrainingEnginePolicyWorkerImpl(TQWorkerMixin, AbstractPolicyWorker):
                 f"refit broadcast exceeded {refit_timeout_s}s and was aborted; "
                 "a generation rank most likely stopped participating"
             )
+
+    def prepare_rollout_refit(
+        self,
+        layout: dict[str, int],
+        execution_batch_bytes: Optional[int] = None,
+    ) -> tuple[bytes, str]:
+        """Plan an NCCL M2N refit channel on ``TrainingEngine`` and return ``(ticket, refit_module_path)``."""
+        import megatron.bridge.engine.refit as refit_module
+        from megatron.bridge.engine import RolloutLayout
+
+        self.engine.cuda()
+        kwargs: dict[str, Any] = {}
+        if execution_batch_bytes is not None:
+            kwargs["execution_batch_bytes"] = execution_batch_bytes
+        ticket = self.engine.prepare_rollout(RolloutLayout(**layout), **kwargs)
+        assert refit_module.__file__ is not None
+        return ticket, refit_module.__file__
+
+    def connect_rollout_refit(self) -> None:
+        """Establish the NCCL M2N communicator prepared by ``prepare_rollout_refit``."""
+        self.engine.connect_rollout()
+
+    @torch.no_grad()
+    def refit_to_rollout(
+        self,
+        refit_timeout_s: Optional[float] = None,
+    ) -> None:
+        """Push weights over the connected ``TrainingEngine`` NCCL M2N channel."""
+        self.engine.cuda()
+        try:
+            self.engine.refit(timeout_s=refit_timeout_s).synchronize()
+        except TimeoutError as exc:
+            raise RefitAborted(str(exc)) from exc
 
     # ---- checkpointing ----
 

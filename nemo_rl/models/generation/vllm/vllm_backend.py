@@ -86,7 +86,7 @@ except ImportError:
     )
 
 
-WeightUpdateTransport = Literal["ipc", "collective", "nccl_reshard"]
+WeightUpdateTransport = Literal["ipc", "collective", "nccl_reshard", "training_engine"]
 UnsupportedNativeRefitTransport = Literal["checkpoint_engine", "sparse_delta"]
 WeightUpdateFinalizer = Callable[[], None]
 
@@ -139,6 +139,98 @@ def _abort_layerwise_reload(root: torch.nn.Module) -> None:
             _place_kernel_tensors(layer, info)
         info.reset()
         LOADING_LAYERS.discard(layer)
+
+
+def _prepare_ordered_layerwise_reload(
+    reload_targets: list[torch.nn.Module],
+) -> Callable[[], None]:
+    """Prepare layerwise reload for an ordered weight stream without meta dry-run/replay.
+
+    vLLM's ``initialize_layerwise_reload`` dry-runs every weight loader on meta tensors to
+    count elements for arbitrary arrival orders, then replays them. When weights arrive
+    grouped by layer (as ``TrainingEngine`` ``RefitPlan`` guarantees), materialize each
+    converted module on its first weight and finalize it when loading moves to the next.
+    """
+    import functools
+
+    from vllm.model_executor.model_loader.reload.layerwise import (
+        _copy_and_restore_kernel_tensors,
+        get_layerwise_info,
+    )
+    from vllm.model_executor.model_loader.reload.meta import (
+        materialize_layer,
+        restore_layer_on_meta,
+    )
+    from vllm.model_executor.model_loader.reload.utils import get_layer_params_buffers
+
+    modules: list[torch.nn.Module] = []
+    seen: set[int] = set()
+    for root in reload_targets:
+        for mod in root.modules():
+            if (
+                id(mod) not in seen
+                and getattr(mod, "quant_method", None) is not None
+                and next(mod.parameters(recurse=False), None) is not None
+            ):
+                seen.add(id(mod))
+                modules.append(mod)
+
+    current: list[torch.nn.Module] = []
+    finished: set[torch.nn.Module] = set()
+
+    def finish_module(module: torch.nn.Module) -> None:
+        if hasattr(module, "_already_called_process_weights_after_loading"):
+            delattr(module, "_already_called_process_weights_after_loading")
+        module.quant_method.process_weights_after_loading(module)
+        update_tp = getattr(module, "update_param_tp_status", None)
+        if update_tp is not None:
+            update_tp()
+        info = get_layerwise_info(module)
+        _copy_and_restore_kernel_tensors(module, info)
+        info.reset()
+        finished.add(module)
+
+    def enter_module(module: torch.nn.Module) -> None:
+        if current and current[0] is module:
+            return
+        if module in finished:
+            raise RuntimeError(
+                f"{type(module).__name__}: weights arrived after the module was finished"
+            )
+        if current:
+            finish_module(current.pop())
+        materialize_layer(module, get_layerwise_info(module))
+        current.append(module)
+
+    def wrap_deferred(module: torch.nn.Module, name: str, loader: Callable) -> Callable:
+        loader = getattr(loader, "_deferred_from", loader)
+
+        @functools.wraps(loader)
+        def load(param, *args, **kwargs):
+            enter_module(module)
+            return loader(getattr(module, name), *args, **kwargs)
+
+        load._deferred_from = loader
+        return load
+
+    for module in modules:
+        info = get_layerwise_info(module)
+        info.kernel_tensors = get_layer_params_buffers(module)
+        info.kernel_non_persistent_buffers = set(module._non_persistent_buffers_set)
+        restore_layer_on_meta(module, info)
+        for name, param in module.named_parameters(recurse=False):
+            param.weight_loader = wrap_deferred(module, name, param.weight_loader)
+
+    def finalize_ordered() -> None:
+        if current:
+            finish_module(current.pop())
+        missing = [type(m).__name__ for m in modules if m not in finished]
+        if missing:
+            raise RuntimeError(
+                f"No weights arrived for {len(missing)} converted modules ({missing[0]}, ...)"
+            )
+
+    return finalize_ordered
 
 
 def _refresh_hpc_modules_after_layerwise_reload(model: torch.nn.Module) -> None:
@@ -1658,7 +1750,7 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
 
     def _uses_native_layerwise_refit(self, transport: WeightUpdateTransport) -> bool:
         """Return whether this transport needs vLLM's layerwise lifecycle."""
-        if transport not in ("ipc", "collective", "nccl_reshard"):
+        if transport not in ("ipc", "collective", "nccl_reshard", "training_engine"):
             return False
         # DSV4 FP8 stays limited to IPC and collective: NCCL reshard writes
         # through prepare-time parameter specs that a full-model reload replaces.
@@ -1804,7 +1896,10 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
 
     @contextmanager
     def _weight_update_lifecycle(
-        self, transport: WeightUpdateTransport
+        self,
+        transport: WeightUpdateTransport,
+        *,
+        ordered: bool = False,
     ) -> Iterator[WeightUpdateFinalizer]:
         """Provide setup/finalization around a transport-owned weight update.
 
@@ -1855,9 +1950,15 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
 
                 added_skip_tensors = deepseek_v4_fp8.SkipNames()
 
+            finish_ordered: Callable[[], None] | None = None
+
             def finalize() -> None:
                 with torch.device(self.device):
-                    finalize_layerwise_reload(model, self.model_config)
+                    if finish_ordered is not None:
+                        with set_current_vllm_config(self.model_runner.vllm_config):
+                            finish_ordered()
+                    else:
+                        finalize_layerwise_reload(model, self.model_config)
                     if use_deepseek_v4_fp8:
                         deepseek_v4_fp8.finalize_refit(model)
                     else:
@@ -1876,9 +1977,15 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
                     with torch.device(self.device):
                         if use_deepseek_v4_fp8:
                             added_skip_tensors = deepseek_v4_fp8.prepare_refit(model)
-                        for reload_target in reload_targets:
-                            initialized_targets.append(reload_target)
-                            initialize_layerwise_reload(reload_target)
+                        if ordered and not use_deepseek_v4_fp8:
+                            initialized_targets.extend(reload_targets)
+                            finish_ordered = _prepare_ordered_layerwise_reload(
+                                reload_targets
+                            )
+                        else:
+                            for reload_target in reload_targets:
+                                initialized_targets.append(reload_target)
+                                initialize_layerwise_reload(reload_target)
                     self._nrl_layerwise_reload_active = True
                     yield finalize
             except BaseException as error:
@@ -2947,8 +3054,196 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
             post_unpack_func=self._load_weights,
         )
 
+    def connect_training_engine_refit(
+        self,
+        rank_prefix: int,
+        ticket: bytes,
+        layout: dict[str, int],
+        refit_module_path: str | None = None,
+    ) -> None:
+        """Build a standalone ``RefitReceiver`` for ``TrainingEngine`` M2N refit.
+
+        Loads Megatron-Bridge's ``engine/refit.py`` directly by file path so the vLLM
+        worker venv needs no ``megatron`` installation (only ``torch`` and ``nccl4py``).
+        """
+        import importlib.util
+        import sys
+        from pathlib import Path
+
+        candidates: list[Path] = []
+        if refit_module_path is not None:
+            candidates.append(Path(refit_module_path))
+        for entry in sys.path:
+            if entry:
+                candidates.append(
+                    Path(entry) / "megatron" / "bridge" / "engine" / "refit.py"
+                )
+        repo_root = Path(__file__).resolve().parents[4]
+        candidates.append(
+            repo_root
+            / "3rdparty"
+            / "Megatron-Bridge-workspace"
+            / "Megatron-Bridge"
+            / "src"
+            / "megatron"
+            / "bridge"
+            / "engine"
+            / "refit.py"
+        )
+        resolved = next((p for p in candidates if p.is_file()), None)
+        if resolved is None:
+            raise ImportError(
+                "Cannot locate Megatron-Bridge's megatron/bridge/engine/refit.py "
+                f"(checked trainer path {refit_module_path!r}, sys.path, and 3rdparty/)."
+            )
+
+        mod_name = "_nemo_rl_training_engine_refit"
+        refit_mod = sys.modules.get(mod_name)
+        if refit_mod is None:
+            spec = importlib.util.spec_from_file_location(mod_name, str(resolved))
+            if spec is None or spec.loader is None:
+                raise ImportError(
+                    f"Cannot load TrainingEngine refit module from {str(resolved)!r}."
+                )
+            refit_mod = importlib.util.module_from_spec(spec)
+            sys.modules[mod_name] = refit_mod
+            spec.loader.exec_module(refit_mod)
+
+        prev = getattr(self, "_training_engine_refit_receiver", None)
+        if prev is not None:
+            prev.close()
+            self._training_engine_refit_receiver = None
+
+        rollout_rank = resolve_rollout_rank(rank_prefix, layout["world_size"])
+        torch.cuda.empty_cache()
+        receiver = refit_mod.RefitReceiver(
+            ticket, rollout_rank, refit_mod.RolloutLayout(**layout)
+        )
+        self._training_engine_refit_receiver = receiver
+        self._training_engine_sharded_names = frozenset(
+            s.resolved_name for s in receiver.plan.specs if s.dst_shard_dim is not None
+        )
+
+    @contextmanager
+    def _training_engine_sharded_loaders(
+        self, model: torch.nn.Module, sharded_names: frozenset[str]
+    ) -> Iterator[set[int]]:
+        """Temporarily allow pre-sharded TP>1 tensors through vLLM's linear and MoE loaders."""
+        import functools
+
+        from vllm.model_executor.layers.linear import LinearBase
+
+        sharded_ptrs: set[int] = set()
+        if not sharded_names:
+            yield sharded_ptrs
+            return
+
+        def is_sharded(tensor: torch.Tensor | None) -> bool:
+            return tensor is not None and (
+                getattr(tensor, "_refit_is_sharded", False)
+                or tensor.data_ptr() in sharded_ptrs
+            )
+
+        def wrap_linear(module: torch.nn.Module, orig_loader):
+            v1_loader = getattr(module, "weight_loader", orig_loader)
+
+            @functools.wraps(orig_loader)
+            def load(param, loaded_weight, *args, **kwargs):
+                if not is_sharded(loaded_weight):
+                    return orig_loader(param, loaded_weight, *args, **kwargs)
+                prev = getattr(param, "is_sharded_weight", False)
+                param.is_sharded_weight = True
+                try:
+                    return v1_loader(param, loaded_weight, *args, **kwargs)
+                finally:
+                    param.is_sharded_weight = prev
+
+            return load
+
+        def wrap_moe(orig_fn):
+            @functools.wraps(orig_fn)
+            def load(*args, **kwargs):
+                if is_sharded(kwargs.get("loaded_weight")):
+                    kwargs["load_full"] = True
+                return orig_fn(*args, **kwargs)
+
+            return load
+
+        restorers: list[tuple[object, str, object]] = []
+        try:
+            for module in model.modules():
+                if isinstance(module, LinearBase):
+                    for param in module.parameters(recurse=False):
+                        orig = getattr(param, "weight_loader", None)
+                        if orig is not None:
+                            restorers.append((param, "weight_loader", orig))
+                            param.weight_loader = wrap_linear(module, orig)
+                elif hasattr(module, "_load_w13") and hasattr(module, "_load_w2"):
+                    for attr in ("_load_w13", "_load_w2"):
+                        orig = getattr(module, attr)
+                        restorers.append((module, attr, orig))
+                        setattr(module, attr, wrap_moe(orig))
+            yield sharded_ptrs
+        finally:
+            for obj, attr, orig in reversed(restorers):
+                setattr(obj, attr, orig)
+
+    def receive_training_engine_refit(
+        self, refit_timeout_s: float | None = None
+    ) -> bool:
+        """Receive one refit from ``TrainingEngine`` over NCCL M2N and load it in place."""
+        from vllm.config import set_current_vllm_config
+
+        from nemo_rl.distributed.refit_watchdog import RefitAborted
+
+        receiver = getattr(self, "_training_engine_refit_receiver", None)
+        if receiver is None:
+            raise RuntimeError(
+                "receive_training_engine_refit called before connect_training_engine_refit"
+            )
+        sharded_names = getattr(self, "_training_engine_sharded_names", frozenset())
+        model = self.model_runner.get_model()
+
+        try:
+            with self._weight_update_lifecycle(
+                "training_engine", ordered=True
+            ) as finalize:
+                with self._training_engine_sharded_loaders(
+                    model, sharded_names
+                ) as sharded_ptrs:
+                    staged = receiver.receive(timeout_s=refit_timeout_s)
+
+                    def streamed_weights():
+                        for spec, tensor in staged:
+                            name = spec.resolved_name
+                            if sharded_names:
+                                ptr = tensor.data_ptr()
+                                if name in sharded_names:
+                                    tensor._refit_is_sharded = True
+                                    sharded_ptrs.add(ptr)
+                                else:
+                                    sharded_ptrs.discard(ptr)
+                            yield name, tensor
+
+                    with set_current_vllm_config(self.model_runner.vllm_config):
+                        model.load_weights(streamed_weights())
+                receiver.synchronize()
+                finalize()
+            torch.cuda.synchronize()
+            return True
+        except TimeoutError as exc:
+            raise RefitAborted(str(exc)) from exc
+
+    def close_training_engine_refit(self) -> None:
+        """Destroy the ``TrainingEngine`` M2N refit receiver if connected."""
+        receiver = getattr(self, "_training_engine_refit_receiver", None)
+        if receiver is not None:
+            receiver.close()
+            self._training_engine_refit_receiver = None
+
     def cleanup(self) -> None:
         """Shutdown and cleanup resources."""
+        self.close_training_engine_refit()
         # Close ZMQ socket and context if they exist
         if hasattr(self, "zmq_socket"):
             self.zmq_socket.close()

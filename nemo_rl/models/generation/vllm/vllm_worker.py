@@ -1631,6 +1631,45 @@ class VllmGenerationWorkerImpl(VllmCheckpointEngineRpcMixin, BaseVllmGenerationW
             traceback.print_exc()
             return False
 
+    def connect_training_engine_refit(
+        self,
+        rank_prefix: int,
+        ticket: bytes,
+        layout: dict[str, int],
+        refit_module_path: Optional[str] = None,
+    ) -> None:
+        """Establish a ``TrainingEngine`` M2N refit receiver on vLLM workers."""
+        self.llm.collective_rpc(
+            "connect_training_engine_refit",
+            args=(rank_prefix, ticket, layout, refit_module_path),
+        )
+
+    def receive_training_engine_refit(
+        self, refit_timeout_s: Optional[float] = None
+    ) -> bool:
+        """Receive weights from ``TrainingEngine`` over NCCL M2N."""
+        try:
+            assert self.llm is not None, (
+                "Attempting to update weights with either an uninitialized vLLM or non-model-owner"
+            )
+            results = self.llm.collective_rpc(
+                "receive_training_engine_refit", args=(refit_timeout_s,)
+            )
+            return bool(all(results))
+        except Exception as e:
+            if is_refit_abort(e):
+                raise RefitAborted(str(e)) from e
+            print(f"Exception during receive_training_engine_refit: {e}")
+            import traceback
+
+            traceback.print_exc()
+            return False
+
+    def close_training_engine_refit(self) -> None:
+        """Close the ``TrainingEngine`` M2N refit receiver on vLLM workers."""
+        if self.llm is not None:
+            self.llm.collective_rpc("close_training_engine_refit")
+
     def _reset_prefix_cache_with_no_batch_in_flight(self) -> None:
         """Finish the engine's queued batches, then reset the prefix cache.
 

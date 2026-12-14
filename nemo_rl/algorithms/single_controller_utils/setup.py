@@ -1211,6 +1211,12 @@ def setup_single_controller(
         )
 
         check_nccl_reshard_refit_support(master_config)
+    elif generation_config.get("refit_transport") == "training_engine":
+        from nemo_rl.weight_sync.training_engine_weight_synchronizer import (
+            validate_training_engine_refit_support,
+        )
+
+        validate_training_engine_refit_support(master_config)
 
     if algo_cfg.val_period > 0 or algo_cfg.val_at_start or algo_cfg.val_at_end:
         raise NotImplementedError(

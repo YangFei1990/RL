@@ -111,7 +111,7 @@ clear error; "absent" means the worker has no such method, so the call fails by 
 
 | Gap | State | What is needed |
 |---|---|---|
-| NCCL reshard refit (`refit_transport: nccl_reshard`, `prepare_nccl_reshard_refit_info`) | Base-class default only | Local parameter shards and their mapping to HF names. |
+| NCCL reshard refit (`refit_transport: nccl_reshard`, `prepare_nccl_reshard_refit_info`) | Base-class default only; use `refit_transport: training_engine` for `TrainingEngine` NCCL M2N refit to non-colocated vLLM (`TrainingEngineWeightSynchronizer` + standalone `RefitReceiver`) | Wire `xferdtensor` metadata only if `nccl_reshard` parity is needed alongside `training_engine`. |
 | SGLang, colocated and distributed (`update_weights_to_sglang_*`, `connect_sglang_rollout_engines_distributed`) | Absent | Same export stream, SGLang transport. |
 | Remote sparse delta sync (`init_remote_sparse_delta_baseline`, `stream_remote_sparse_weights`, `finish_remote_sparse_delta_sync`) | Absent | |
 | Pre-quantized refit (`enable_refit_prequantize`) | Absent | |
