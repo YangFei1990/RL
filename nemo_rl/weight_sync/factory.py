@@ -58,8 +58,10 @@ def validate_offload_policy_before_refit(
             "offload_policy_before_refit applies only to non-colocated refit."
         )
     supported_transports = (
-        (None, "nccl_reshard")
-        if generation_backend in (VLLM_BACKEND, TRTLLM_BACKEND)
+        (None, "nccl_reshard", "training_engine")
+        if generation_backend == VLLM_BACKEND
+        else (None, "nccl_reshard")
+        if generation_backend == TRTLLM_BACKEND
         else (None, "mcore", "nccl_reshard")
         if generation_backend == MEGATRON_BACKEND
         else ()
@@ -216,6 +218,30 @@ def create_weight_synchronizer(
             raise ValueError(
                 "train_cluster and inference_cluster are required "
                 "for non-colocated weight synchronization."
+            )
+
+        if generation.cfg.get("refit_transport") == "training_engine":
+            if generation_backend != VLLM_BACKEND:
+                raise NotImplementedError(
+                    "refit_transport='training_engine' is only supported for vLLM "
+                    f"generation, got {generation_backend!r}."
+                )
+            if not policy_cfg.get("training_engine"):
+                raise ValueError(
+                    "refit_transport='training_engine' requires policy.training_engine "
+                    "to be configured."
+                )
+            from nemo_rl.weight_sync.training_engine_weight_synchronizer import (
+                TrainingEngineWeightSynchronizer,
+            )
+
+            return TrainingEngineWeightSynchronizer(
+                policy=policy,
+                generation=generation,
+                train_cluster=train_cluster,
+                inference_cluster=inference_cluster,
+                refit_timeout_s=refit_timeout_s,
+                offload_policy_before_refit=offload_policy_before_refit,
             )
 
         if generation.cfg.get("refit_transport") == "nccl_reshard":

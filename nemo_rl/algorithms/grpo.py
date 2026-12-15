@@ -1790,8 +1790,11 @@ def setup(
             )
             assert remote_transport is not None
             remote_synchronizer_cls = VllmRemoteSparseWeightSynchronizer
-        elif refit_transport is not None and refit_transport != "nccl_reshard":
-            # nccl_reshard is handled below via nccl_reshard_refit_enabled,
+        elif refit_transport is not None and refit_transport not in (
+            "nccl_reshard",
+            "training_engine",
+        ):
+            # nccl_reshard and training_engine are handled below via dedicated synchronizers,
             # not via checkpoint-engine.
             checkpoint_engine_config = checkpoint_engine_refit_config(generation_config)
             assert checkpoint_engine_config is not None
@@ -1973,8 +1976,17 @@ def setup(
     nccl_reshard_refit_enabled = (
         generation_config.get("refit_transport") == "nccl_reshard"
     )
+    training_engine_refit_enabled = (
+        generation_config.get("refit_transport") == "training_engine"
+    )
     if nccl_reshard_refit_enabled:
         check_nccl_reshard_refit_support(master_config)
+    if training_engine_refit_enabled:
+        from nemo_rl.weight_sync.training_engine_weight_synchronizer import (
+            validate_training_engine_refit_support,
+        )
+
+        validate_training_engine_refit_support(master_config.policy)
 
     refit_transport = generation_config.get("refit_transport")
     if refit_transport is not None and not (
@@ -2006,7 +2018,11 @@ def setup(
     ):
         t0 = time.perf_counter()
         # init collective; these refits need an attached weight synchronizer.
-        if nccl_reshard_refit_enabled or offload_policy_before_refit:
+        if (
+            nccl_reshard_refit_enabled
+            or training_engine_refit_enabled
+            or offload_policy_before_refit
+        ):
             policy_generation.weight_synchronizer = create_weight_synchronizer(
                 policy=policy,
                 generation=policy_generation,
@@ -2092,7 +2108,9 @@ def setup(
         if getattr(
             policy_generation, "weight_synchronizer", None
         ) is None and _needs_hf_refit_handshake(
-            backend, nccl_reshard_refit_enabled, colocated_inference
+            backend,
+            nccl_reshard_refit_enabled or training_engine_refit_enabled,
+            colocated_inference,
         ):
             if policy_generation is not None:
                 initialize_refit_metadata(policy, policy_generation)

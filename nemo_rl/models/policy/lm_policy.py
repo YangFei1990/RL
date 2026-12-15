@@ -1496,6 +1496,33 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
         )
         return futures
 
+    def prepare_rollout_refit(
+        self,
+        layout: dict[str, int],
+        execution_batch_bytes: Optional[int] = None,
+    ) -> tuple[bytes, str]:
+        """Plan a ``TrainingEngine`` M2N refit channel and return ``(ticket, refit_module_path)``."""
+        futures = self.worker_group.run_all_workers_single_data(
+            "prepare_rollout_refit",
+            layout=layout,
+            execution_batch_bytes=execution_batch_bytes,
+        )
+        results = ray.get(futures)
+        return results[0]
+
+    def connect_rollout_refit(self) -> list[ray.ObjectRef]:
+        """Establish the ``TrainingEngine`` M2N communicator on all training workers."""
+        return self.worker_group.run_all_workers_single_data("connect_rollout_refit")
+
+    def refit_to_rollout(
+        self, refit_timeout_s: Optional[float] = None
+    ) -> list[ray.ObjectRef]:
+        """Send weights to rollout workers via ``TrainingEngine`` M2N refit."""
+        return self.worker_group.run_all_workers_single_data(
+            "refit_to_rollout",
+            refit_timeout_s=refit_timeout_s,
+        )
+
     def sync_params_before_refit(self) -> None:
         """Materialize the latest parameters on every policy worker before refit."""
         futures = self.worker_group.run_all_workers_single_data(

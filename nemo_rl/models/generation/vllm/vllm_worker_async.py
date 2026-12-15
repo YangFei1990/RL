@@ -2158,6 +2158,49 @@ class VllmAsyncGenerationWorkerImpl(
             "prepare_nccl_reshard_refit_info", args=(refit_info,)
         )
 
+    async def connect_training_engine_refit_async(
+        self,
+        rank_prefix: int,
+        ticket: bytes,
+        layout: dict[str, int],
+        refit_module_path: Optional[str] = None,
+    ) -> None:
+        """Async version of connect_training_engine_refit."""
+        await self.llm.collective_rpc(
+            "connect_training_engine_refit",
+            args=(rank_prefix, ticket, layout, refit_module_path),
+        )
+
+    async def receive_training_engine_refit_async(
+        self, refit_timeout_s: Optional[float] = None
+    ) -> bool:
+        """Async version of receive_training_engine_refit."""
+        try:
+            assert self.llm is not None, (
+                "Attempting to update weights with either an uninitialized vLLM or non-model-owner"
+            )
+            result_or_coro = await self.llm.collective_rpc(
+                "receive_training_engine_refit", args=(refit_timeout_s,)
+            )
+            if asyncio.iscoroutine(result_or_coro):
+                worker_results = await result_or_coro
+            else:
+                worker_results = result_or_coro
+            return bool(all(worker_results))
+        except Exception as e:
+            if is_refit_abort(e):
+                raise RefitAborted(str(e)) from e
+            print(f"Exception during receive_training_engine_refit_async: {e}")
+            import traceback
+
+            traceback.print_exc()
+            return False
+
+    async def close_training_engine_refit_async(self) -> None:
+        """Async version of close_training_engine_refit."""
+        if self.llm is not None:
+            await self.llm.collective_rpc("close_training_engine_refit")
+
     async def nccl_reshard_refit_async(
         self, refit_timeout_s: Optional[float] = None
     ) -> bool:

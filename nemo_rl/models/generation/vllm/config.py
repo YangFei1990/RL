@@ -40,7 +40,9 @@ from nemo_rl.models.generation.vllm.quantization.nvfp4_pertoken_config import (
 from nemo_rl.models.generation.vllm.worker_utils import resolve_vllm_dp_size
 
 VllmRefitTransportName = Literal["s3", "zmq"]
-VllmRefitSelector = Literal["vllm_s3_sparse", "vllm_zmq_sparse", "nixl", "nccl_reshard"]
+VllmRefitSelector = Literal[
+    "vllm_s3_sparse", "vllm_zmq_sparse", "nixl", "nccl_reshard", "training_engine"
+]
 VLLM_SPARSE_REFIT_TRANSPORTS = frozenset({"vllm_s3_sparse", "vllm_zmq_sparse"})
 REFITTABLE_FP8_KV_CACHE_DTYPES = frozenset({"fp8", "fp8_e4m3"})
 
@@ -702,14 +704,14 @@ def normalize_vllm_refit_config(config: VllmConfig) -> VllmRefitConfig | None:
     if transport is None:
         return None
     _reject_native_mxfp8_linear_refit_transport(config, transport)
-    if transport == "nccl_reshard":
-        # nccl_reshard doesn't takes refit_cfg.
+    if transport in ("nccl_reshard", "training_engine"):
+        # nccl_reshard and training_engine do not take refit_cfg.
         return None
     if transport not in get_args(VllmRefitSelector) and ":" not in transport:
         raise ValueError(
             f"Unknown vLLM refit transport {transport!r}: expected null, "
-            "'nccl_reshard', 'vllm_s3_sparse', 'vllm_zmq_sparse', 'nixl', or a "
-            "'module:ClassName' checkpoint-engine path."
+            "'nccl_reshard', 'training_engine', 'vllm_s3_sparse', 'vllm_zmq_sparse', "
+            "'nixl', or a 'module:ClassName' checkpoint-engine path."
         )
     # The encoder-cache reset is implemented only on the collective/IPC and
     # nccl_reshard async refit paths (both returned above). Fail loudly rather
