@@ -1216,7 +1216,7 @@ def setup_single_controller(
             validate_training_engine_refit_support,
         )
 
-        validate_training_engine_refit_support(master_config)
+        validate_training_engine_refit_support(master_config.policy)
 
     if algo_cfg.val_period > 0 or algo_cfg.val_at_start or algo_cfg.val_at_end:
         raise NotImplementedError(

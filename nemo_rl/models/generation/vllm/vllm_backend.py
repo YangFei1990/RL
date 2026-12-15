@@ -3054,6 +3054,41 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
             post_unpack_func=self._load_weights,
         )
 
+    def _validate_training_engine_refit_model(self, layout: dict[str, int]) -> None:
+        """Reject realized vLLM model layouts that ``TrainingEngine`` refit cannot populate safely."""
+        from nemo_rl.models.generation.vllm.quantization import fp8
+
+        if fp8.is_fp8_model(self.model_runner.vllm_config):
+            raise ValueError(
+                "refit_transport='training_engine' does not support FP8 vLLM rollout "
+                "models yet because the receiver does not regenerate FP8 weight scales."
+            )
+
+        if layout.get("expert_parallel_size", 1) <= 1:
+            return
+
+        model = self.model_runner.get_model()
+        for module in model.modules():
+            if not getattr(module, "use_ep", False):
+                continue
+            moe_cfg = getattr(module, "moe_config", None)
+            parallel_cfg = getattr(moe_cfg, "moe_parallel_config", None)
+            if bool(getattr(parallel_cfg, "enable_eplb", False)):
+                raise ValueError(
+                    "refit_transport='training_engine' does not support dynamic vLLM "
+                    "expert load balancing (enable_eplb=True)."
+                )
+            strategy = getattr(
+                getattr(module, "expert_map_manager", None),
+                "placement_strategy",
+                getattr(module, "expert_placement_strategy", None),
+            )
+            if strategy != "linear":
+                raise ValueError(
+                    "refit_transport='training_engine' requires linear vLLM expert "
+                    f"placement under EP>1, got {strategy!r} on {type(module).__name__}."
+                )
+
     def connect_training_engine_refit(
         self,
         rank_prefix: int,
@@ -3069,6 +3104,8 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
         import importlib.util
         import sys
         from pathlib import Path
+
+        self._validate_training_engine_refit_model(layout)
 
         candidates: list[Path] = []
         if refit_module_path is not None:

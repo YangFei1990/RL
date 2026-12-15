@@ -23,6 +23,7 @@ Drives the two-phase control-plane-agnostic handshake:
    ``generation.receive_training_engine_refit()`` concurrently.
 """
 
+from collections.abc import Mapping
 from contextlib import nullcontext
 from typing import Any, Optional
 
@@ -33,12 +34,12 @@ from nemo_rl.utils.timer import Timer
 from nemo_rl.weight_sync.interfaces import WeightSynchronizer
 
 
-def validate_training_engine_refit_support(master_config: Any) -> None:
+def validate_training_engine_refit_support(policy_cfg: Mapping[str, Any]) -> None:
     """Validate setup preconditions for ``refit_transport='training_engine'``."""
-    policy_cfg = master_config["policy"]
     generation_cfg = policy_cfg.get("generation") or {}
     colocated_cfg = generation_cfg.get("colocated") or {}
     vllm_cfg = generation_cfg.get("vllm_cfg") or {}
+    vllm_kwargs = generation_cfg.get("vllm_kwargs") or {}
 
     errors: list[str] = []
     if not policy_cfg.get("training_engine"):
@@ -62,6 +63,12 @@ def validate_training_engine_refit_support(master_config: Any) -> None:
             "policy.generation.refit_transport='training_engine' requires "
             "vllm_cfg.pipeline_parallel_size=1."
         )
+    precision = vllm_cfg.get("precision")
+    if precision == "fp8" or vllm_cfg.get("is_mx", False):
+        errors.append(
+            "policy.generation.refit_transport='training_engine' does not support "
+            f"FP8 rollout models yet (precision={precision!r}, is_mx={vllm_cfg.get('is_mx', False)!r})."
+        )
     kv_cache_dtype = str(vllm_cfg.get("kv_cache_dtype", "auto"))
     if kv_cache_dtype in REFITTABLE_FP8_KV_CACHE_DTYPES:
         errors.append(
@@ -72,6 +79,11 @@ def validate_training_engine_refit_support(master_config: Any) -> None:
         errors.append(
             "policy.generation.refit_transport='training_engine' does not support "
             "vllm_cfg.refit_prequantize=true."
+        )
+    if vllm_kwargs.get("enable_eplb", False):
+        errors.append(
+            "policy.generation.refit_transport='training_engine' does not support "
+            "dynamic vLLM expert load balancing (enable_eplb=true)."
         )
     if errors:
         raise ValueError(

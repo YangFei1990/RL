@@ -1986,7 +1986,7 @@ def setup(
             validate_training_engine_refit_support,
         )
 
-        validate_training_engine_refit_support(master_config)
+        validate_training_engine_refit_support(master_config.policy)
 
     refit_transport = generation_config.get("refit_transport")
     if refit_transport is not None and not (
